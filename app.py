@@ -557,18 +557,8 @@ with tab_data:
         mime="text/csv",
     )
 
-    st.markdown("#### Calculation notes")
-    st.caption(
-        "The exported fields retain the engine's internal names for traceability. `Market_Value` "
-        "is model price × face value × quantity; `G_Spread_bps` is an indicative yield differential; "
-        "`CS01_Position` is a DV01 proxy for corporate bonds; and the key-rate output is a linear "
-        "maturity allocation. These are not substitutes for market-price, coupon-schedule, accrued-interest, "
-        "spread-curve, or key-rate repricing data."
-    )
-
 st.divider()
 st.markdown(
-    '<p class="note">FIXED INCOME PORTFOLIO ANALYTICS &nbsp; • &nbsp; '
-    'Model outputs are dependent on workbook inputs and the conventions implemented in the source modules.</p>',
+    '<p class="note">FIXED INCOME PORTFOLIO ANALYTICS</p>',
     unsafe_allow_html=True,
 )
