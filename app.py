@@ -27,6 +27,7 @@ try:
         load_portfolio_data,
         run_parallel_rate_shocks,
     )
+    from src.bond_pricing import bond_price_from_ytm
 except ImportError as exc:
     st.error(
         "Could not import the analytics modules from `src/`. "
@@ -76,9 +77,12 @@ PLOT_LAYOUT = {
 }
 
 
-def money(value: float, currency: str = "USD") -> str:
+def money(value: float, currency: str = "USD", decimals: int | None = None) -> str:
+    """Format currency without hiding small risk numbers through whole-dollar rounding."""
     symbol = "$" if currency == "USD" else currency + " "
-    return f"{symbol}{value:,.0f}"
+    if decimals is None:
+        decimals = 4 if 0 < abs(float(value)) < 1 else (2 if abs(float(value)) < 100 else 0)
+    return f"{symbol}{value:,.{decimals}f}"
 
 
 def pct(value: float, digits: int = 2) -> str:
@@ -112,12 +116,30 @@ def validate_workbook(portfolio: pd.DataFrame, curve: pd.DataFrame):
         raise ValueError(" | ".join(problems))
     if portfolio.empty or curve.empty:
         raise ValueError("The Portfolio and Treasury_Curve sheets must both contain data.")
-    if (pd.to_numeric(portfolio["Face_Value"], errors="coerce") <= 0).any():
+    numeric_fields = ["Face_Value", "Quantity", "Coupon_Rate", "Frequency", "Yield_to_Maturity"]
+    for field in numeric_fields:
+        values = pd.to_numeric(portfolio[field], errors="coerce")
+        if values.isna().any() or not np.isfinite(values.astype(float)).all():
+            raise ValueError(f"{field} contains missing or non-numeric values.")
+    if (pd.to_numeric(portfolio["Face_Value"]) <= 0).any():
         raise ValueError("Face_Value must be positive for every holding.")
-    if (pd.to_numeric(portfolio["Quantity"], errors="coerce") < 0).any():
-        raise ValueError("Quantity cannot be negative.")
-    if (pd.to_numeric(portfolio["Frequency"], errors="coerce") <= 0).any():
+    if (pd.to_numeric(portfolio["Quantity"]) <= 0).any():
+        raise ValueError("Quantity must be positive for every holding.")
+    frequencies = pd.to_numeric(portfolio["Frequency"])
+    if ((frequencies <= 0) | (frequencies % 1 != 0)).any():
         raise ValueError("Coupon payment Frequency must be a positive integer.")
+    if portfolio["Bond_ID"].astype(str).duplicated().any():
+        raise ValueError("Bond_ID values must be unique.")
+    if "ISIN" in portfolio and portfolio["ISIN"].astype(str).duplicated().any():
+        raise ValueError("ISIN values must be unique.")
+    if (pd.to_numeric(portfolio["Yield_to_Maturity"]) <= -1).any():
+        raise ValueError("Yield_to_Maturity must be greater than -100%.")
+    curve_tenors = pd.to_numeric(curve["Tenor_Years"], errors="coerce")
+    curve_yields = pd.to_numeric(curve["Benchmark_Yield"], errors="coerce")
+    if curve_tenors.isna().any() or curve_yields.isna().any():
+        raise ValueError("Treasury curve tenors and yields must be numeric and complete.")
+    if (curve_tenors <= 0).any() or curve_tenors.duplicated().any():
+        raise ValueError("Treasury curve tenors must be positive and unique.")
 
 
 # ---------------------------------------------------------------------------
@@ -150,13 +172,55 @@ try:
     curve_raw["Tenor_Years"] = pd.to_numeric(curve_raw["Tenor_Years"], errors="coerce")
     curve_raw["Benchmark_Yield"] = pd.to_numeric(curve_raw["Benchmark_Yield"], errors="coerce")
     curve_raw = curve_raw.dropna(subset=["Tenor_Years", "Benchmark_Yield"]).sort_values("Tenor_Years")
+    if (portfolio_raw["Maturity_Date"].dt.date <= valuation_date).any():
+        expired = portfolio_raw.loc[portfolio_raw["Maturity_Date"].dt.date <= valuation_date, "Bond_ID"].astype(str).tolist()
+        raise ValueError("Maturity date must be after valuation date. Expired holdings: " + ", ".join(expired))
+    if not np.isfinite(curve_raw[["Tenor_Years", "Benchmark_Yield"]].to_numpy(dtype=float)).all():
+        raise ValueError("Treasury curve contains non-finite values.")
 
     analytics_df = enrich_portfolio_analytics(
         portfolio_raw, curve_raw, valuation_date=valuation_date
     )
+
+    # Central-difference DV01 from +/-1bp repricing. This is exact relative to
+    # the repository's simplified cash-flow pricing function, not contractual terms.
+    dv01_per_bond = []
+    for _, row in analytics_df.iterrows():
+        y = float(row["Yield_to_Maturity"])
+        bump = 0.0001
+        args = {
+            "maturity_years": float(row["Years_to_Maturity"]),
+            "face_value": float(row["Face_Value"]),
+            "coupon_rate": float(row["Coupon_Rate"]),
+            "frequency": int(row["Frequency"]),
+            "bond_type": str(row["Bond_Type"]),
+        }
+        p_down = bond_price_from_ytm(ytm=y - bump, **args)
+        p_up = bond_price_from_ytm(ytm=y + bump, **args)
+        if p_down <= p_up:
+            raise ValueError(f"Price/yield monotonicity check failed for {row['Bond_ID']}.")
+        dv01_per_bond.append((p_down - p_up) / 2.0)
+    analytics_df["DV01_Per_Bond"] = dv01_per_bond
+    analytics_df["DV01_Position"] = analytics_df["DV01_Per_Bond"] * analytics_df["Quantity"].astype(float)
+    analytics_df["CS01_Position"] = np.where(
+        analytics_df["Sector"].astype(str).str.strip().str.lower().eq("sovereign"),
+        0.0, analytics_df["DV01_Position"]
+    )
+    total_dv01 = float(analytics_df["DV01_Position"].sum())
+    analytics_df["DV01_Contribution_%"] = (
+        analytics_df["DV01_Position"] / total_dv01 * 100.0 if total_dv01 else 0.0
+    )
     summary = compute_portfolio_summary(analytics_df)
     krd_df = compute_key_rate_durations(analytics_df)
     scenario_df = run_parallel_rate_shocks(analytics_df)
+    if not np.isfinite(analytics_df.select_dtypes(include=[np.number]).to_numpy(dtype=float)).all():
+        raise ValueError("Calculated analytics contain non-finite values. Check workbook inputs.")
+    if (analytics_df["Clean_or_Model_Price"] <= 0).any():
+        raise ValueError("One or more model prices are non-positive. Check yields and bond terms.")
+    curve_min, curve_max = float(curve_raw["Tenor_Years"].min()), float(curve_raw["Tenor_Years"].max())
+    out_of_curve = analytics_df.loc[
+        (analytics_df["Years_to_Maturity"] < curve_min) | (analytics_df["Years_to_Maturity"] > curve_max), "Bond_ID"
+    ].astype(str).tolist()
 except Exception as exc:
     st.error("The portfolio could not be processed. Check the workbook structure and input values.")
     st.exception(exc)
@@ -174,6 +238,25 @@ st.markdown(
     f'{analytics_df["Issuer"].nunique()} issuers</p>',
     unsafe_allow_html=True,
 )
+st.warning(
+    "Model outputs, not live market marks. The workbook does not contain observed bond prices, "
+    "coupon dates, accrued-interest inputs, or a documented Treasury curve methodology. "
+    "Treat model values and spread measures as indicative until those inputs are supplied."
+)
+if out_of_curve:
+    st.warning("These bonds are outside the supplied Treasury curve tenor range; benchmark yields are extrapolated at the nearest endpoint: " + ", ".join(out_of_curve))
+
+with st.expander("Model scope, assumptions and data limitations"):
+    st.markdown(
+        """
+        - **Pricing:** the current engine builds a simplified remaining cash-flow schedule from maturity and coupon frequency. It does not use contractual coupon dates, accrued interest, settlement lag, business-day adjustments, or separate clean/dirty prices.
+        - **Day count:** ACT/ACT is approximated using 365.25 days; 30/360 is simplified. These are not full instrument-specific market conventions.
+        - **Portfolio value:** model price × face value × quantity; it is not an observed market value because no market prices are supplied.
+        - **Spread:** the yield differential is against a linearly interpolated workbook benchmark. The curve type and timestamp are not documented, so this is not represented as a validated G-spread/OAS.
+        - **Credit risk:** corporate CS01 is a DV01 proxy, not an independent credit-spread repricing result. Sovereign CS01 is set to zero by the current classification rule.
+        - **Curve risk:** the maturity-bucket DV01 allocation is an allocation proxy, not independently bumped key-rate duration. Parallel scenarios shift each bond's YTM, not Treasury rates and credit spreads separately.
+        """
+    )
 st.divider()
 
 # Keep currency explicit: workbook contains US Treasury and US corporate identifiers.
@@ -193,11 +276,11 @@ tab_overview, tab_bonds, tab_risk, tab_curve, tab_data = st.tabs(
 with tab_overview:
     st.subheader("Portfolio snapshot")
     k1, k2, k3, k4, k5 = st.columns(5)
-    k1.metric("Market value", money(summary["Total_Market_Value"], CURRENCY))
+    k1.metric("Model portfolio value", money(summary["Total_Market_Value"], CURRENCY))
     k2.metric("Weighted YTM", pct(summary["Weighted_YTM_%"], 3))
     k3.metric("Modified duration", f'{summary["Weighted_Modified_Duration"]:.2f} yrs')
     k4.metric("Portfolio DV01", money(summary["Total_Portfolio_DV01"], CURRENCY))
-    k5.metric("Weighted G-spread", f'{summary["Weighted_G_Spread_bps"]:.1f} bps')
+    k5.metric("Weighted yield differential", f'{summary["Weighted_G_Spread_bps"]:.1f} bps')
 
     st.markdown(" ")
     left, right = st.columns([1.15, 1])
@@ -206,10 +289,12 @@ with tab_overview:
         sector_df = analytics_df.groupby("Sector", as_index=False)["Market_Value"].sum()
         fig_sector = px.pie(
             sector_df, names="Sector", values="Market_Value", hole=0.62,
-            title="Portfolio allocation", color_discrete_sequence=px.colors.qualitative.Safe,
+            color_discrete_sequence=px.colors.qualitative.Safe,
         )
-        fig_sector.update_layout(**PLOT_LAYOUT)
-        fig_sector.update_traces(textposition="inside", textinfo="percent+label")
+        fig_sector.update_layout(**PLOT_LAYOUT, showlegend=True,
+                                 legend={"orientation": "h", "y": -0.18, "x": 0, "font": {"size": 10}},
+                                 margin={"l": 8, "r": 8, "t": 10, "b": 90})
+        fig_sector.update_traces(textposition="inside", textinfo="percent")
         st.plotly_chart(fig_sector, use_container_width=True)
     with right:
         st.markdown("#### Credit rating distribution")
@@ -239,8 +324,8 @@ with tab_overview:
     r1, r2, r3, r4 = st.columns(4)
     r1.metric("Macaulay duration", f'{summary["Weighted_Macaulay_Duration"]:.2f} yrs')
     r2.metric("Convexity", f'{summary["Weighted_Convexity"]:.2f}')
-    r3.metric("Portfolio CS01", money(summary["Total_Portfolio_CS01"], CURRENCY))
-    r4.metric("Weighted G-spread", f'{summary["Weighted_G_Spread_bps"]:.1f} bps')
+    r3.metric("Corporate CS01 proxy", money(summary["Total_Portfolio_CS01"], CURRENCY))
+    r4.metric("Weighted yield differential", f'{summary["Weighted_G_Spread_bps"]:.1f} bps')
 
 
 # ---------------------------------------------------------------------------
@@ -258,8 +343,8 @@ with tab_bonds:
         f"{bond['Credit_Rating']}  |  Matures {pd.Timestamp(bond['Maturity_Date']).strftime('%d %b %Y')}"
     )
     b1, b2, b3, b4, b5 = st.columns(5)
-    b1.metric("Model price", f'{bond["Clean_or_Model_Price"]:,.2f}')
-    b2.metric("Position market value", money(bond["Market_Value"], CURRENCY))
+    b1.metric("Model price (per face value)", f'{bond["Clean_or_Model_Price"]:,.2f}')
+    b2.metric("Model position value", money(bond["Market_Value"], CURRENCY))
     b3.metric("YTM", pct(float(bond["Yield_to_Maturity"]) * 100, 3))
     b4.metric("Modified duration", f'{bond["Modified_Duration"]:.3f}')
     b5.metric("DV01", money(bond["DV01_Position"], CURRENCY))
@@ -288,11 +373,21 @@ with tab_bonds:
             ("Macaulay duration", f'{bond["Macaulay_Duration"]:.4f}'),
             ("Modified duration", f'{bond["Modified_Duration"]:.4f}'),
             ("Convexity", f'{bond["Convexity"]:.4f}'),
-            ("DV01 per bond", money(float(bond["DV01_Per_Bond"]), CURRENCY)),
-            ("G-spread", f'{bond["G_Spread_bps"]:.1f} bps'),
-            ("CS01 position", money(float(bond["CS01_Position"]), CURRENCY)),
+            ("DV01 per bond", money(float(bond["DV01_Per_Bond"]), CURRENCY, decimals=4)),
+            ("Indicative yield differential", f'{bond["G_Spread_bps"]:.1f} bps'),
+            ("CS01 proxy / position", money(float(bond["CS01_Position"]), CURRENCY, decimals=2)),
         ]
         st.dataframe(pd.DataFrame(risk_fields, columns=["Measure", "Value"]), hide_index=True, use_container_width=True)
+
+    analytic_dv01 = float(bond["Modified_Duration"]) * float(bond["Clean_or_Model_Price"]) * 0.0001
+    bump_dv01 = float(bond["DV01_Per_Bond"])
+    dv01_gap = bump_dv01 - analytic_dv01
+    st.caption(
+        f"DV01 validation (per bond): central-difference repricing = {money(bump_dv01, CURRENCY, decimals=4)}; "
+        f"duration approximation = {money(analytic_dv01, CURRENCY, decimals=4)}; "
+        f"difference = {money(dv01_gap, CURRENCY, decimals=6)}. "
+        "This checks internal numerical consistency under the current pricing engine, not market-convention accuracy."
+    )
 
     st.markdown("#### Position contribution")
     c1, c2, c3 = st.columns(3)
@@ -337,24 +432,25 @@ with tab_bonds:
 # ---------------------------------------------------------------------------
 with tab_risk:
     st.subheader("Portfolio risk")
-    st.markdown("#### Key-rate duration")
+    st.markdown("#### Maturity-bucket DV01 allocation (proxy)")
     krd_left, krd_right = st.columns([1.1, 1])
     with krd_left:
         fig_krd = px.bar(
             krd_df, x="Tenor", y="Key_Rate_Duration", text="Key_Rate_Duration",
-            title="Key-rate duration by tenor",
+            title="Duration-equivalent allocation by maturity bucket",
         )
-        fig_krd.update_layout(**PLOT_LAYOUT, xaxis_title="Key-rate tenor", yaxis_title="Duration contribution")
+        fig_krd.update_layout(**PLOT_LAYOUT, xaxis_title="Maturity bucket", yaxis_title="Duration-equivalent contribution")
         st.plotly_chart(fig_krd, use_container_width=True)
     with krd_right:
         fig_krd_dv01 = px.bar(
             krd_df, x="Tenor", y="Key_Rate_DV01", text="Key_Rate_DV01",
             title="DV01 allocation by tenor",
         )
-        fig_krd_dv01.update_layout(**PLOT_LAYOUT, xaxis_title="Key-rate tenor", yaxis_title="DV01 (USD)")
+        fig_krd_dv01.update_layout(**PLOT_LAYOUT, xaxis_title="Maturity bucket", yaxis_title="Allocated DV01 (USD)")
         st.plotly_chart(fig_krd_dv01, use_container_width=True)
 
-    st.markdown("#### Parallel interest-rate shocks")
+    st.caption("This is a linear maturity allocation of total DV01. It is not a true key-rate duration calculation because individual curve nodes are not shocked and bonds are not repriced against a zero/spot curve.")
+    st.markdown("#### Parallel yield shocks")
     shock_range = st.slider(
         "Scenario range (basis points)", min_value=25, max_value=300,
         value=200, step=25, help="Displays symmetric positive and negative parallel shifts."
@@ -391,7 +487,7 @@ with tab_risk:
     st.caption(
         "Exact repricing revalues each bond using the existing cash-flow pricing function. "
         "Duration and duration-plus-convexity are portfolio-level approximations. "
-        "These scenarios apply a parallel shift to each bond's YTM; they are not key-rate curve shocks."
+        "These scenarios apply a parallel shift to each bond's YTM. They do not separate Treasury-rate risk from issuer-spread risk and are not key-rate curve shocks."
     )
 
 
@@ -412,21 +508,21 @@ with tab_curve:
                             xaxis_title="Tenor (years)", yaxis_title="Benchmark yield (%)")
     st.plotly_chart(fig_curve, use_container_width=True)
 
-    st.markdown("#### Bond G-spreads")
+    st.markdown("#### Indicative yield differential vs Treasury benchmark")
     spread_view = analytics_df.sort_values("G_Spread_bps", ascending=True)
     fig_spread = px.bar(
         spread_view, x="G_Spread_bps", y="Bond_ID", orientation="h",
         color="Sector", hover_data=["Issuer", "Yield_to_Maturity", "Benchmark_Yield", "Credit_Rating"],
-        title="Yield spread to interpolated Treasury benchmark",
+        title="Yield differential to interpolated workbook benchmark",
     )
-    fig_spread.update_layout(**PLOT_LAYOUT, xaxis_title="G-spread (bps)", yaxis_title="Bond")
+    fig_spread.update_layout(**PLOT_LAYOUT, xaxis_title="Yield differential (bps)", yaxis_title="Bond")
     st.plotly_chart(fig_spread, use_container_width=True)
     st.dataframe(
         curve_raw.rename(columns={"Tenor_Years": "Tenor (years)", "Tenor_Label": "Tenor", "Benchmark_Yield": "Yield"})
         .style.format({"Yield": "{:.3%}"}),
         hide_index=True, use_container_width=True,
     )
-    st.caption("Benchmark yields are taken directly from the workbook. Bond benchmark yields are linearly interpolated by remaining maturity.")
+    st.caption("Benchmark yields are taken directly from the workbook and linearly interpolated by remaining maturity. The workbook does not identify whether these are par, zero, or fitted spot rates; the differential is therefore indicative, not a validated G-spread.")
 
 
 # ---------------------------------------------------------------------------
@@ -477,9 +573,11 @@ with tab_data:
 
     st.markdown("#### Calculation notes")
     st.caption(
-        "All calculated metrics are produced by the Python functions in `src/bond_pricing.py` "
-        "and `src/portfolio_risk.py`. The app is a presentation and interaction layer; it does "
-        "not independently implement bond-pricing formulas."
+        "The exported fields retain the engine's internal names for traceability. `Market_Value` "
+        "is model price × face value × quantity; `G_Spread_bps` is an indicative yield differential; "
+        "`CS01_Position` is a DV01 proxy for corporate bonds; and the key-rate output is a linear "
+        "maturity allocation. These are not substitutes for market-price, coupon-schedule, accrued-interest, "
+        "spread-curve, or key-rate repricing data."
     )
 
 st.divider()
