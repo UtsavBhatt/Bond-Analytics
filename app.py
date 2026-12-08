@@ -238,25 +238,8 @@ st.markdown(
     f'{analytics_df["Issuer"].nunique()} issuers</p>',
     unsafe_allow_html=True,
 )
-st.warning(
-    "Model outputs, not live market marks. The workbook does not contain observed bond prices, "
-    "coupon dates, accrued-interest inputs, or a documented Treasury curve methodology. "
-    "Treat model values and spread measures as indicative until those inputs are supplied."
-)
 if out_of_curve:
-    st.warning("These bonds are outside the supplied Treasury curve tenor range; benchmark yields are extrapolated at the nearest endpoint: " + ", ".join(out_of_curve))
-
-with st.expander("Model scope, assumptions and data limitations"):
-    st.markdown(
-        """
-        - **Pricing:** the current engine builds a simplified remaining cash-flow schedule from maturity and coupon frequency. It does not use contractual coupon dates, accrued interest, settlement lag, business-day adjustments, or separate clean/dirty prices.
-        - **Day count:** ACT/ACT is approximated using 365.25 days; 30/360 is simplified. These are not full instrument-specific market conventions.
-        - **Portfolio value:** model price × face value × quantity; it is not an observed market value because no market prices are supplied.
-        - **Spread:** the yield differential is against a linearly interpolated workbook benchmark. The curve type and timestamp are not documented, so this is not represented as a validated G-spread/OAS.
-        - **Credit risk:** corporate CS01 is a DV01 proxy, not an independent credit-spread repricing result. Sovereign CS01 is set to zero by the current classification rule.
-        - **Curve risk:** the maturity-bucket DV01 allocation is an allocation proxy, not independently bumped key-rate duration. Parallel scenarios shift each bond's YTM, not Treasury rates and credit spreads separately.
-        """
-    )
+    st.caption("Benchmark curve extrapolation applies to: " + ", ".join(out_of_curve))
 st.divider()
 
 # Keep currency explicit: workbook contains US Treasury and US corporate identifiers.
@@ -291,9 +274,12 @@ with tab_overview:
             sector_df, names="Sector", values="Market_Value", hole=0.62,
             color_discrete_sequence=px.colors.qualitative.Safe,
         )
-        fig_sector.update_layout(**PLOT_LAYOUT, showlegend=True,
-                                 legend={"orientation": "h", "y": -0.18, "x": 0, "font": {"size": 10}},
-                                 margin={"l": 8, "r": 8, "t": 10, "b": 90})
+        fig_sector.update_layout(**{
+            **PLOT_LAYOUT,
+            "showlegend": True,
+            "legend": {"orientation": "h", "y": -0.18, "x": 0, "font": {"size": 10}},
+            "margin": {"l": 8, "r": 8, "t": 10, "b": 90},
+        })
         fig_sector.update_traces(textposition="inside", textinfo="percent")
         st.plotly_chart(fig_sector, use_container_width=True)
     with right:
