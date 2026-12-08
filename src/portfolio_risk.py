@@ -138,9 +138,11 @@ def run_parallel_rate_shocks(
         shocks_bps = [-200, -150, -100, -50, -25, 0, 25, 50, 100, 150, 200]
 
     base_mv = float(enriched_df["Market_Value"].sum())
-    summary = compute_portfolio_summary(enriched_df)
-    port_dur = summary["Weighted_Modified_Duration"]
-    port_conv = summary["Weighted_Convexity"]
+    # Use full-precision bond analytics for scenario approximations.
+    # compute_portfolio_summary rounds display values and should not feed calculations.
+    weights = enriched_df["Market_Value"] / base_mv if base_mv else enriched_df["Market_Value"] * 0.0
+    port_dur = float(np.sum(weights * enriched_df["Modified_Duration"]))
+    port_conv = float(np.sum(weights * enriched_df["Convexity"]))
 
     results = []
     for bps in shocks_bps:
