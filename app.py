@@ -275,7 +275,7 @@ with overview:
         sector_df = analytics_df.groupby("Sector", as_index=False)["Market_Value"].sum()
         fig = px.pie(sector_df, names="Sector", values="Market_Value", hole=.68, color_discrete_sequence=[ACCENT, ACCENT_2, "#d59be7", "#f0b86e", "#7fb3d5", "#8ed081"])
         fig.update_traces(textposition="outside", textinfo="percent", textfont={"size": 11})
-        fig.update_layout(**PLOT_LAYOUT, height=330, margin={"l": 12, "r": 12, "t": 18, "b": 12}, showlegend=True)
+        fig.update_layout(**{**PLOT_LAYOUT, "height": 330, "margin": {"l": 12, "r": 12, "t": 18, "b": 12}, "showlegend": True})
         fig.add_annotation(text=f'{len(sector_df)}<br><span style="font-size:11px">sectors</span>', x=.5, y=.5, showarrow=False, font={"size": 21, "color": "#eef3f8"})
         st.plotly_chart(fig, use_container_width=True)
 
@@ -283,7 +283,7 @@ with overview:
         st.markdown('<div class="section-title">Credit quality</div>', unsafe_allow_html=True)
         rating_df = analytics_df.groupby("Credit_Rating", as_index=False)["Market_Value"].sum().sort_values("Market_Value")
         fig = px.bar(rating_df, x="Market_Value", y="Credit_Rating", orientation="h", text_auto=".3s", color="Market_Value", color_continuous_scale=["#1d4e50", ACCENT])
-        fig.update_layout(**PLOT_LAYOUT, height=330, margin={"l": 12, "r": 12, "t": 18, "b": 44}, coloraxis_showscale=False, xaxis_title="Market value (USD)", yaxis_title="")
+        fig.update_layout(**{**PLOT_LAYOUT, "height": 330, "margin": {"l": 12, "r": 12, "t": 18, "b": 44}, "coloraxis_showscale": False, "xaxis_title": "Market value (USD)", "yaxis_title": ""})
         fig.update_traces(marker_line_width=0)
         st.plotly_chart(fig, use_container_width=True)
 
