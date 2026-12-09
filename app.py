@@ -41,7 +41,7 @@ except ImportError as exc:
 # Page configuration and visual system
 # ---------------------------------------------------------------------------
 st.set_page_config(
-    page_title="Fixed Income | Portfolio Analytics",
+    page_title="Bond Desk Portfolio Analytics",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -145,7 +145,7 @@ def validate_workbook(portfolio: pd.DataFrame, curve: pd.DataFrame):
 # ---------------------------------------------------------------------------
 # Sidebar: data and valuation controls
 # ---------------------------------------------------------------------------
-st.sidebar.markdown("### FIXED INCOME")
+st.sidebar.markdown("## Bond Desk")
 st.sidebar.caption("Portfolio analytics terminal")
 st.sidebar.divider()
 
