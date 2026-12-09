@@ -21,7 +21,7 @@ try:
         load_portfolio_data,
         run_parallel_rate_shocks,
     )
-    from src.bond_pricing import bond_price_from_ytm
+    from src.bond_pricing import bond_price_from_ytm, calculate_bond_analytics
 except ImportError as exc:
     st.error("Analytics modules could not be loaded.")
     st.exception(exc)
@@ -255,7 +255,7 @@ st.markdown("<div style='height:.75rem'></div>", unsafe_allow_html=True)
 st.markdown(f'<div class="status-bar"><span class="status-dot"></span>Workbook loaded' + (" · benchmark extrapolation active" if out_of_curve else " · benchmark coverage complete") + '</div>', unsafe_allow_html=True)
 st.markdown("<div style='height:.25rem'></div>", unsafe_allow_html=True)
 
-overview, bond_view, risk_view, curve_view, data_view = st.tabs(["Overview", "Bond detail", "Risk", "Yield curve", "Holdings"])
+overview, bond_view, risk_view, curve_view, data_view, bond_lab = st.tabs(["Overview", "Bond detail", "Risk", "Yield curve", "Holdings", "Bond Lab"])
 
 # -----------------------------------------------------------------------------
 # Overview
@@ -434,4 +434,106 @@ with data_view:
     st.download_button("Download enriched portfolio", data=analytics_df.to_csv(index=False).encode("utf-8"), file_name=f"bond_portfolio_analytics_{safe_download_name(valuation_date)}.csv", mime="text/csv")
 
 st.markdown("<div style='height:1rem'></div>", unsafe_allow_html=True)
+
+# -----------------------------------------------------------------------------
+# Bond Lab — user-defined bond analytics
+# -----------------------------------------------------------------------------
+with bond_lab:
+    st.markdown('<div class="section-title">Build a bond</div>', unsafe_allow_html=True)
+    st.markdown('<div class="section-copy">Enter the terms of a bond to calculate its price and interest-rate risk. This is separate from the loaded portfolio.</div>', unsafe_allow_html=True)
+
+    default_maturity = (pd.Timestamp(valuation_date) + pd.DateOffset(years=5)).date()
+    with st.form("custom_bond_form"):
+        input_left, input_mid, input_right = st.columns(3)
+        with input_left:
+            custom_face = st.number_input("Face value", min_value=1.0, value=1000.0, step=100.0)
+            custom_coupon_pct = st.number_input("Annual coupon (%)", min_value=0.0, max_value=100.0, value=8.0, step=0.25)
+            custom_bond_type = st.selectbox("Bond type", ["Fixed", "Zero"])
+        with input_mid:
+            custom_ytm_pct = st.number_input("Yield to maturity (%)", min_value=-5.0, max_value=100.0, value=9.0, step=0.25)
+            custom_frequency = st.selectbox("Coupon payments per year", [1, 2, 4, 12], index=1, disabled=custom_bond_type == "Zero")
+            custom_day_count = st.selectbox("Day-count convention", ["ACT/ACT", "30/360"])
+        with input_right:
+            custom_maturity = st.date_input("Maturity date", value=default_maturity, min_value=(pd.Timestamp(valuation_date) + pd.Timedelta(days=1)).date())
+            custom_quantity = st.number_input("Number of bonds", min_value=1.0, value=1.0, step=1.0)
+        submitted = st.form_submit_button("Calculate bond analytics", type="primary", use_container_width=True)
+
+    if submitted:
+        try:
+            if custom_maturity <= valuation_date:
+                raise ValueError("Maturity date must be after the valuation date.")
+            effective_coupon = 0.0 if custom_bond_type == "Zero" else custom_coupon_pct / 100.0
+            effective_frequency = 1 if custom_bond_type == "Zero" else int(custom_frequency)
+            custom_analytics = calculate_bond_analytics(
+                valuation_date=valuation_date,
+                maturity_date=custom_maturity,
+                ytm=custom_ytm_pct / 100.0,
+                face_value=float(custom_face),
+                coupon_rate=effective_coupon,
+                frequency=effective_frequency,
+                quantity=float(custom_quantity),
+                day_count=custom_day_count,
+                bond_type=custom_bond_type,
+            )
+            st.session_state["bond_lab_result"] = {
+                "inputs": {
+                    "face_value": float(custom_face),
+                    "coupon_rate": effective_coupon,
+                    "ytm": custom_ytm_pct / 100.0,
+                    "frequency": effective_frequency,
+                    "quantity": float(custom_quantity),
+                    "bond_type": custom_bond_type,
+                },
+                "analytics": custom_analytics,
+            }
+        except Exception as exc:
+            st.error(f"Unable to calculate this bond: {exc}")
+
+    custom_result = st.session_state.get("bond_lab_result")
+    if custom_result:
+        a = custom_result["analytics"]
+        terms = custom_result["inputs"]
+        st.divider()
+        st.markdown('<div class="section-title">Valuation and risk</div>', unsafe_allow_html=True)
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Price per bond", f'{a["Clean_or_Model_Price"]:,.2f}')
+        m2.metric("Position value", money(a["Market_Value"], CURRENCY))
+        m3.metric("Macaulay duration", f'{a["Macaulay_Duration"]:.3f} yrs')
+        m4.metric("Modified duration", f'{a["Modified_Duration"]:.3f} yrs')
+        m5, m6, m7, m8 = st.columns(4)
+        m5.metric("Convexity", f'{a["Convexity"]:.3f}')
+        m6.metric("DV01 per bond", money(a["DV01_Per_Bond"], CURRENCY))
+        m7.metric("Position DV01", money(a["DV01_Position"], CURRENCY))
+        m8.metric("Years to maturity", f'{a["Years_to_Maturity"]:.2f} yrs')
+
+        st.markdown('<div class="section-title">Yield and price sensitivity</div>', unsafe_allow_html=True)
+        shocks = np.arange(-200, 201, 25)
+        base_yield = terms["ytm"]
+        scenario_rows = []
+        for shock in shocks:
+            shocked_yield = max(base_yield + shock / 10000.0, -0.02)
+            shocked_price = bond_price_from_ytm(
+                ytm=shocked_yield,
+                maturity_years=a["Years_to_Maturity"],
+                face_value=terms["face_value"],
+                coupon_rate=terms["coupon_rate"],
+                frequency=terms["frequency"],
+                bond_type=terms["bond_type"],
+            )
+            scenario_rows.append({
+                "Yield shock (bps)": int(shock),
+                "Price per bond": shocked_price,
+                "Position value": shocked_price * terms["quantity"],
+            })
+        custom_scenarios = pd.DataFrame(scenario_rows)
+        fig = px.line(custom_scenarios, x="Yield shock (bps)", y="Price per bond", markers=True)
+        fig.update_traces(line={"color": ACCENT, "width": 3}, marker={"size": 7, "color": ACCENT})
+        fig.add_vline(x=0, line_dash="dot", line_color=SOFT)
+        fig.update_layout(**PLOT_LAYOUT, height=330, xaxis_title="Change in yield (bps)", yaxis_title="Model price")
+        st.plotly_chart(fig, use_container_width=True)
+        st.dataframe(custom_scenarios, hide_index=True, use_container_width=True)
+        st.caption(f'Valued as of {pd.Timestamp(valuation_date).strftime("%d %b %Y")} · {terms["bond_type"]} bond · {terms["frequency"]} payment(s) per year')
+    else:
+        st.info("Enter the bond terms above and select Calculate bond analytics to view its valuation and risk profile.")
+
 st.caption("BOND DESK · FIXED INCOME PORTFOLIO ANALYTICS")
